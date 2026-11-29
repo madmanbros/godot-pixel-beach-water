@@ -17,10 +17,29 @@ const TERRAIN := """shader_type spatial;
 render_mode unshaded, cull_back;
 """ + HELPERS + """
 uniform sampler2D dep : filter_linear, repeat_enable;
+uniform sampler2D hgt : filter_nearest, repeat_enable;      // the beach as drawn (r)
+uniform sampler2D hgd : filter_nearest, repeat_enable;      // how far the sand has moved from it (r + g; zero until it moves)
+uniform sampler2D rockt : filter_linear, repeat_enable;     // the bedrock (r + g)
 uniform float flipv = 0.0;
 uniform float px_scale = 1.0;
-varying vec3 wp; varying vec3 nw;
-void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; nw = NORMAL; }
+varying vec3 wp; varying vec3 nw; varying float h0v;
+float cellh0(vec2 c) { c.x = clamp(c.x, 0.0, 191.0); c.y = mod(c.y, 192.0); return textureLod(hgt, (c + 0.5) / 192.0, 0.0).r; }
+float cellm(vec2 c) { c.x = clamp(c.x, 0.0, 191.0); c.y = mod(c.y, 192.0); vec4 m = textureLod(hgd, (c + 0.5) / 192.0, 0.0); return m.r + m.g; }
+float cellh(vec2 c) { return cellh0(c) + cellm(c); }
+void vertex() {
+	vec3 w = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec2 c = floor(w.xz / W * 192.0);                                   // this vertex's cell
+	VERTEX.y = cellh(c);                                                // the ground moves with the sand
+	h0v = cellh0(c);                                                    // where it was at the reset
+	// the normal exactly as the mesh was built: from the cells left/right (clamped at the board's ends) and
+	// above/below (wrapping along the shore)
+	// Where neither this cell nor its four neighbours have moved, the mesh's own normal is kept (bit for bit the
+	// picture the beach always had); moved sand gets its normal worked out the same way here.
+	float moved = abs(cellm(c)) + abs(cellm(c - vec2(1.0, 0.0))) + abs(cellm(c + vec2(1.0, 0.0))) + abs(cellm(c - vec2(0.0, 1.0))) + abs(cellm(c + vec2(0.0, 1.0)));
+	if (moved > 0.0) NORMAL = normalize(vec3(cellh(c - vec2(1.0, 0.0)) - cellh(c + vec2(1.0, 0.0)), 2.0 * W / 192.0, cellh(c - vec2(0.0, 1.0)) - cellh(c + vec2(0.0, 1.0))));
+	nw = NORMAL;
+	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
 void fragment() {
 	vec2 u = wp.xz / W; vec4 D = texture(dep, vec2(u.x, flipv > 0.5 ? 1.0 - u.y : u.y));
 	float d = D.r + D.g; float foam = D.b; float wet = D.a; float b = wp.y;
@@ -42,6 +61,15 @@ void fragment() {
 		float wd = vn(wp.xz * 0.55 + 3.0) * 0.7 + vn(wp.xz * 1.9) * 0.3;
 		if (wd > 0.62) c = wd > 0.68 ? vec3(0.150, 0.330, 0.250) : vec3(0.210, 0.410, 0.300);
 	}
+	// bedrock where the water has stripped the sand off it: dark, cracked stone, a thin sand dusting at the edges
+	vec4 rkv = texture(rockt, wp.xz / W); float thick = b - (rkv.r + rkv.g);
+	if (thick < 0.06 && b < h0v - 0.01) {
+		float cr = vn(wp.xz * 3.1) * 0.6 + vn(wp.xz * 9.0) * 0.4;
+		vec3 rc = mix(vec3(0.360, 0.300, 0.255), vec3(0.560, 0.480, 0.400), smoothstep(0.0, 0.8, l));
+		if (cr > 0.66) rc *= 0.78;
+		rc = mix(rc, rc * vec3(0.80, 0.86, 0.88), clamp(wet, 0.0, 1.0) * 0.6);
+		c = mix(rc, c, smoothstep(0.015, 0.06, thick));
+	}
 	// froth left on the sand by the last wave: a lacy white line that fades
 	float lace = vn(wp.xz * 6.0) * 0.6 + h21(cell) * 0.4;
 	if (d < 0.004 && foam > 0.12 + 0.55 * lace) c = foam > 0.3 + 0.5 * lace ? vec3(0.965, 0.975, 0.945) : vec3(0.860, 0.890, 0.830);
@@ -52,8 +80,14 @@ void fragment() {
 # ---------------------------------------------------------------- the board's sides (a diorama, like the clip)
 const SKIRT := """shader_type spatial;
 render_mode unshaded, cull_disabled;
+uniform sampler2D hgt : filter_nearest, repeat_enable;
+uniform sampler2D hgd : filter_nearest, repeat_enable;
 varying vec3 wp;
-void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void vertex() {
+	vec3 w = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	if (COLOR.r > 0.5) { vec4 m = textureLod(hgd, w.xz / 38.4, 0.0); VERTEX.y = textureLod(hgt, w.xz / 38.4, 0.0).r + (m.r + m.g); }     // the top edge follows the sand
+	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
 void fragment() {
 	float k = clamp((wp.y + 3.0) / 5.0, 0.0, 1.0);
 	vec3 c = mix(vec3(0.290, 0.200, 0.130), vec3(0.620, 0.430, 0.270), k);
@@ -67,7 +101,8 @@ const WATER := """shader_type spatial;
 render_mode unshaded, blend_mix, cull_back, depth_draw_opaque, shadows_disabled;
 """ + HELPERS + """
 uniform sampler2D dep : filter_linear, repeat_enable;     // the simulation: depth (hi + lo), foam, wet
-uniform sampler2D hgt : filter_linear, repeat_enable;     // the sand
+uniform sampler2D hgt : filter_linear, repeat_enable;     // the sand as drawn
+uniform sampler2D hgd : filter_linear, repeat_enable;     // how far it has moved (r + g; zero until it moves)
 uniform float flipv = 0.0;
 uniform vec4 hero_p = vec4(0.0, -99.0, 0.0, 0.0);          // xyz, w: 1 = standing in water
 uniform float ppu = 11.3137;
@@ -84,12 +119,12 @@ uniform vec3 view_dir = vec3(-0.61, 0.5, 0.61);                // toward the cam
 uniform float px_scale = 1.0;                                     // picture pixels per art pixel (crisp settings)
 vec4 sim(vec2 xz) { vec2 u = xz / W; return texture(dep, vec2(u.x, flipv > 0.5 ? 1.0 - u.y : u.y)); }
 float dd(vec2 xz) { xz.x = clamp(xz.x, 0.1, W - 0.1); vec4 D = textureLod(dep, vec2(xz.x / W, flipv > 0.5 ? 1.0 - xz.y / W : xz.y / W), 0.0); return D.r + D.g; }
-float bb(vec2 xz) { xz.x = clamp(xz.x, 0.1, W - 0.1); return textureLod(hgt, xz / W, 0.0).r; }     // the sand (never read across the board's edge)
+float bb(vec2 xz) { xz.x = clamp(xz.x, 0.1, W - 0.1); vec4 m = textureLod(hgd, xz / W, 0.0); return textureLod(hgt, xz / W, 0.0).r + (m.r + m.g); }     // the sand (never read across the board's edge)
 vec4 simv(vec2 xz) { vec2 u = xz / W; return textureLod(dep, vec2(u.x, flipv > 0.5 ? 1.0 - u.y : u.y), 0.0); }
 
 void vertex() {
 	vec3 w = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	float b = textureLod(hgt, w.xz / W, 0.0).r;
+	vec4 mb = textureLod(hgd, w.xz / W, 0.0); float b = textureLod(hgt, w.xz / W, 0.0).r + (mb.r + mb.g);
 	vec4 D = simv(w.xz); float d = D.r + D.g;
 	if (side > 0.5) {
 		VERTEX.y = COLOR.r > 0.5 ? b + (d > 0.003 ? d + 0.02 : 0.0) : b;     // a sheet from the sea floor to the surface

@@ -6,6 +6,8 @@ extends RefCounted
 const N := 192
 const L := 0.2
 var h := PackedFloat32Array()
+var rockh := PackedFloat32Array()        # the bedrock under the sand (and the boulders, which are all rock)
+var rock_cells := PackedByteArray()      # 1 where a boulder stands
 var depth0 := PackedFloat32Array()
 var chan := PackedFloat32Array()          # 0..1: how much of a river channel a cell is (no plants there)
 var river := Vector4.ZERO                 # for the simulation: centre row, half width, inflow
@@ -48,7 +50,7 @@ func build(seed_ := 7) -> void:
 	n1.seed = seed_; n1.frequency = 0.035; n1.fractal_octaves = 3
 	n2.seed = seed_ + 1; n2.frequency = 0.06; n2.fractal_octaves = 2
 	n3.seed = seed_ + 2; n3.frequency = 0.02
-	h.resize(N * N); depth0.resize(N * N); chan.resize(N * N)
+	h.resize(N * N); depth0.resize(N * N); chan.resize(N * N); rockh.resize(N * N); rock_cells.resize(N * N); rock_cells.fill(0)
 	for j in N:
 		for i in N:
 			var s := float(i) / N + _nz(n3, i * 0.3, j) * 0.045
@@ -73,13 +75,31 @@ func build(seed_ := 7) -> void:
 						b = minf(b, bed + (dz / w) * (dz / w) * 0.32 + (0.05 if k > 0 else 0.0))
 						cm = maxf(cm, 1.0 - dz / (w * 2.4))
 			h[j * N + i] = b; chan[j * N + i] = cm
+	# the bedrock: deep under the dunes and the sea floor, nearer the top under the flats (the sand there is
+	# 0.6 - 1.0 m thick), so only a channel that keeps cutting for a long time reaches it
 	for j in N:
 		for i in N:
-			depth0[j * N + i] = maxf(0.0, -h[j * N + i])          # the sea, and every pool below sea level
-			if chan[j * N + i] > 0.55 and i < int(N * 0.74): depth0[j * N + i] = maxf(depth0[j * N + i], 0.10)
+			var s := float(i) / N
+			var thick := lerpf(2.6, 0.80 + 0.22 * _nz(n1, i * 0.7 + 40.0, j * 0.7), _ss(0.28, 0.45, s))
+			thick = lerpf(thick, 1.4, _ss(0.73, 0.82, s))
+			rockh[j * N + i] = h[j * N + i] - thick
+	_fill_depth()
 	river = Vector4(_chan_center(0, 0), 3.5, 1.6, 0.0)
 	for i in range(int(N * 0.50), int(N * 0.66), 6): channel_samples.append(Vector2i(i, posmod(int(round(_chan_center(i, 0))), N)))
 	_place()
+
+func _fill_depth() -> void:
+	for j in N:
+		for i in N:
+			depth0[j * N + i] = maxf(0.0, -h[j * N + i])          # the sea, and every pool below sea level
+			if chan[j * N + i] > 0.55 and i < int(N * 0.74) and rock_cells[j * N + i] == 0: depth0[j * N + i] = maxf(depth0[j * N + i], 0.10)
+
+# Under the boulders the ground is rock: `top` holds the height of the rock's top surface per cell (-INF elsewhere),
+# rasterised from the rock meshes. The sand heights stay exactly as drawn (the water runs as it always did); only
+# the sand there cannot be picked up, and the rock wears away very slowly.
+func stamp_rocks(top: PackedFloat32Array) -> void:
+	for k in N * N:
+		if top[k] > h[k]: rockh[k] = h[k]; rock_cells[k] = 1
 
 func _place() -> void:
 	var rng := RandomNumberGenerator.new(); rng.seed = 11

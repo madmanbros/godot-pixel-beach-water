@@ -1,8 +1,12 @@
 extends Node
 # WATER TEST: the reel's beach water (simulated waves running up the sand, foam, see-through shallows),
-# with fish swimming in it and Glowdune's mirror-camera reflections. The sand does not erode.
+# with fish swimming in it and Glowdune's mirror-camera reflections, and sand that the water moves: the backwash
+# cuts channels down the beach that join and grow back inland, the sand settles out as bars and fans where the
+# flow slows, steep banks slump, the boulders stand while the sand around them is scoured. No two runs end up the
+# same: every reset sorts the sand grains a little differently (how fast a flow must run to move them), and the
+# flow does the rest. The water itself is the same as ever: same waves, same foam, same clear water.
 # Keys: WASD walk, V iso/top, wheel or Z zoom, LMB pour water, 0-3 wave height, T reflections on/off,
-#       R reset the water, H help, F11 fullscreen, Esc quit.
+#       E sand moving on/off, [ ] sand speed, R reset water and sand, H help, F11 fullscreen, Esc quit.
 const SIM := preload("res://sim.gd")
 const BEACH := preload("res://beach.gd")
 const SH := preload("res://shaders.gd")
@@ -46,6 +50,14 @@ var shot_dir := ""
 var shots_done := {}
 var demo_dir := Vector2.ZERO
 var demo_target := Vector3.ZERO
+var rock_list: Array = []         # [{"mesh", "xf", "mi", "cells", "base_y"}]: the boulders, and the cells they stand on
+var sand_img: Image               # the sand, read back from the simulation now and then (hero, plants, shells, boulders)
+var rock_img: Image
+var h0 := PackedFloat32Array()    # the sand at the last reset, and its bedrock
+var rock0 := PackedFloat32Array()
+var plant_nodes: Array = []
+var shell_nodes: Array = []
+var beach_seed := 0
 
 func _ready() -> void:
 	rng.seed = 5
@@ -53,10 +65,16 @@ func _ready() -> void:
 	if "demo" in args: mode = "demo"
 	if "pixel" in args: pic = 0
 	if "ultra" in args: pic = 2
+	if "lapse" in args: mode = "lapse"; shot_dir = OS.get_environment("SHOT_DIR") if OS.get_environment("SHOT_DIR") != "" else ProjectSettings.globalize_path("user://lapse"); DirAccess.make_dir_recursive_absolute(shot_dir)
 	if "shots" in args: mode = "shots"; shot_dir = OS.get_environment("SHOT_DIR") if OS.get_environment("SHOT_DIR") != "" else ProjectSettings.globalize_path("user://shots")
 	if mode == "shots": DirAccess.make_dir_recursive_absolute(shot_dir)
 	beach = BEACH.new(); beach.build()
-	sim = SIM.new(); add_child(sim); sim.setup(beach.h, beach.depth0); sim.river = beach.river
+	_build_rocks()
+	beach_seed = 1 if mode != "" else int(Time.get_unix_time_from_system()) % 100000
+	h0 = beach.h.duplicate(); rock0 = beach.rockh.duplicate()
+	sim = SIM.new(); sim.grain_seed = beach_seed; add_child(sim); sim.setup(beach.h, beach.depth0, rock0); sim.river = beach.river
+	if "still" in args: sim.erosion = false              # (checks) the sand held still: the water exactly as the original
+	if "morfac" in OS.get_environment("WT_ARGS"): sim.morfac = float(OS.get_environment("WT_ARGS").split("=")[1])
 	_make_view()
 	_make_terrain(); _make_water(); _make_props(); _make_hero(); _make_fish()
 	_make_reflection()
@@ -79,7 +97,7 @@ func _make_screen() -> void:
 	screen = TextureRect.new(); screen.texture = view.get_texture(); screen.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	screen.expand_mode = TextureRect.EXPAND_IGNORE_SIZE; screen.stretch_mode = TextureRect.STRETCH_SCALE; cl.add_child(screen)
 	help = Label.new(); help.position = Vector2(12, 8); help.add_theme_font_size_override("font_size", 15); help.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8)); help.add_theme_constant_override("outline_size", 4)
-	help.text = "WATER TEST\nWASD walk   V iso/top   Wheel/Z zoom\nLMB pour water   0-3 waves   T reflections\nP picture: pixel / crisp / ultra crisp\nR reset water   H hide this   F11 fullscreen"
+	help.text = "WATER TEST\nWASD walk   V iso/top   Wheel/Z zoom\nLMB pour water   0-3 waves   T reflections\nE sand moves on/off   [ ] sand speed\nP picture: pixel / crisp / ultra crisp\nR reset water + sand   H hide this   F11 fullscreen"
 	cl.add_child(help)
 	info = Label.new(); info.add_theme_font_size_override("font_size", 13); info.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8)); info.add_theme_constant_override("outline_size", 4); cl.add_child(info)
 	if mode != "": help.visible = false; info.visible = false
@@ -125,18 +143,30 @@ func _edges() -> Array:      # the four edges of the board, as lists of (i, j) c
 
 func _make_terrain() -> void:
 	var mi := MeshInstance3D.new(); mi.mesh = _grid_mesh(true); mi.layers = 2
+	mi.custom_aabb = AABB(Vector3(0, -6, 0), Vector3(WMAP, 12, WMAP))     # the shader moves the ground: never cull it
 	mats["terrain"] = _shader(SH.TERRAIN); mats["terrain"].set_shader_parameter("dep", sim.depth_texture()); mi.material_override = mats["terrain"]; view.add_child(mi)
-	var v := PackedVector3Array(); var idx := PackedInt32Array()
+	var v := PackedVector3Array(); var idx := PackedInt32Array(); var col := PackedColorArray()
 	for ed in _edges():
 		for k in ed.size() - 1:
 			var c0: Vector2i = ed[k]; var c1: Vector2i = ed[k + 1]; var base := v.size()
 			for c in [c0, c1]:
 				var p := Vector3((c.x + 0.5) * L, beach.h[c.y * N + c.x], (c.y + 0.5) * L)
-				v.append(p); v.append(Vector3(p.x, -3.0, p.z))
+				v.append(p); v.append(Vector3(p.x, -3.0, p.z)); col.append(Color(1, 0, 0)); col.append(Color(0, 0, 0))
 			idx.append_array([base, base + 2, base + 1, base + 2, base + 3, base + 1])
-	var arr := []; arr.resize(Mesh.ARRAY_MAX); arr[Mesh.ARRAY_VERTEX] = v; arr[Mesh.ARRAY_INDEX] = idx
+	var arr := []; arr.resize(Mesh.ARRAY_MAX); arr[Mesh.ARRAY_VERTEX] = v; arr[Mesh.ARRAY_COLOR] = col; arr[Mesh.ARRAY_INDEX] = idx
 	var m := ArrayMesh.new(); m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
-	var sk := MeshInstance3D.new(); sk.mesh = m; sk.layers = 2; sk.material_override = _shader(SH.SKIRT); view.add_child(sk)
+	var sk := MeshInstance3D.new(); sk.mesh = m; sk.layers = 2; sk.custom_aabb = AABB(Vector3(-1, -6, -1), Vector3(WMAP + 2, 12, WMAP + 2))
+	mats["skirt"] = _shader(SH.SKIRT); sk.material_override = mats["skirt"]; view.add_child(sk)
+	_bind_sand()
+
+# the sand textures change once the sand starts to move (and on a reset): every material that draws it follows
+func _bind_sand() -> void:
+	var mv: Texture2D = sim.moved_texture()
+	if mats.get("_mv") == mv and mats.get("_ht") == sim.height_texture(): return
+	mats["_mv"] = mv; mats["_ht"] = sim.height_texture()
+	for key in ["terrain", "skirt", "water", "water_side"]:
+		if mats.has(key): mats[key].set_shader_parameter("hgt", sim.height_texture()); mats[key].set_shader_parameter("hgd", mv)
+	mats["terrain"].set_shader_parameter("rockt", sim.rock_texture())
 
 # ---------------------------------------------------------------- the water: a grid lifted by the simulation, plus its sides
 func _make_water() -> void:
@@ -159,6 +189,7 @@ func _make_water() -> void:
 	mats["water_side"] = _shader(SH.WATER.replace("cull_back", "cull_disabled")); mats["water_side"].set_shader_parameter("side", 1.0); sd.material_override = mats["water_side"]; view.add_child(sd)
 	for key in ["water", "water_side"]:
 		mats[key].set_shader_parameter("dep", sim.depth_texture()); mats[key].set_shader_parameter("hgt", sim.height_texture())
+	mats.erase("_mv"); _bind_sand()
 
 # ---------------------------------------------------------------- dune plants, the rock, shells
 func _flat(mesh: Mesh) -> ArrayMesh:
@@ -169,6 +200,50 @@ func _merge(parts: Array) -> ArrayMesh:          # [[mesh, Transform3D], ...] ->
 	st.deindex(); st.generate_normals(); return st.commit()
 func _prop_mat(lit: String, mid: String, dark: String, sway := 0.0) -> ShaderMaterial:
 	var m := _shader(SH.PROP); m.set_shader_parameter("c_lit", Color(lit)); m.set_shader_parameter("c_mid", Color(mid)); m.set_shader_parameter("c_dark", Color(dark)); m.set_shader_parameter("sway", sway); return m
+
+# The rock: a lumpy, flat-shaded boulder sitting on the flats, and a smaller one beside it. Each is rasterised into
+# the ground (the top of the rock over every cell it covers), so the water runs round it instead of through it,
+# and the ground under it is rock, which the water wears away KROCK times slower than sand.
+func _build_rocks() -> void:
+	var top := PackedFloat32Array(); top.resize(N * N); top.fill(-INF)
+	for r in 2:
+		var sp := SphereMesh.new(); sp.radius = 1.0; sp.height = 2.0; sp.radial_segments = 8; sp.rings = 5
+		var st := SurfaceTool.new(); st.create_from(sp, 0); var arrs := st.commit_to_arrays(); var vs: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
+		var nz := FastNoiseLite.new(); nz.seed = 3 + r; nz.frequency = 1.3
+		for k in vs.size():
+			var q: Vector3 = vs[k]; vs[k] = q * (1.0 + 0.28 * nz.get_noise_3dv(q * 1.7)); if vs[k].y < -0.2: vs[k].y = -0.2
+		arrs[Mesh.ARRAY_VERTEX] = vs; var am := ArrayMesh.new(); am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrs)
+		var s := 1.0 if r == 0 else 0.45
+		var pos: Vector3 = beach.rock + (Vector3.ZERO if r == 0 else Vector3(1.5, 0, 1.2)) + Vector3(0, 0.15 * s, 0)
+		pos.y = beach.height_at(pos.x, pos.z) + 0.1 * s
+		var tn := Node3D.new(); tn.scale = Vector3(1.55, 1.05, 1.3) * s; tn.position = pos; tn.rotation.y = 0.6 + r     # placed exactly as a node places it
+		var xf := tn.transform; tn.free()
+		var mesh := _flat(am)
+		var cells := PackedInt32Array()
+		var faces := mesh.get_faces()
+		for f in range(0, faces.size(), 3):
+			var a: Vector3 = xf * faces[f]; var b: Vector3 = xf * faces[f + 1]; var c: Vector3 = xf * faces[f + 2]
+			var i0 := maxi(0, int(floor(minf(a.x, minf(b.x, c.x)) / L))); var i1 := mini(N - 1, int(ceil(maxf(a.x, maxf(b.x, c.x)) / L)))
+			var j0 := int(floor(minf(a.z, minf(b.z, c.z)) / L)); var j1 := int(ceil(maxf(a.z, maxf(b.z, c.z)) / L))
+			var den := (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z)
+			if absf(den) < 1e-9: continue
+			for j in range(j0, j1 + 1):
+				for i in range(i0, i1 + 1):
+					var x := (i + 0.5) * L; var z := (j + 0.5) * L
+					var w1 := ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / den
+					var w2 := ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / den
+					var w3 := 1.0 - w1 - w2
+					if w1 < -1e-6 or w2 < -1e-6 or w3 < -1e-6: continue
+					var k := posmod(j, N) * N + i
+					top[k] = maxf(top[k], w1 * a.y + w2 * b.y + w3 * c.y)
+					if not cells.has(k): cells.append(k)
+		rock_list.append({"mesh": mesh, "xf": xf, "scl": Vector3(1.55, 1.05, 1.3) * s, "rot": 0.6 + r, "cells": cells, "base_y": pos.y})
+	beach.stamp_rocks(top)
+
+func reset_all() -> void:
+	beach_seed += 1
+	sim.reset(beach.depth0, h0, rock0, beach_seed)
+	sand_img = null; rock_img = null
 
 func _make_props() -> void:
 	var bush := SphereMesh.new(); bush.radius = 0.30; bush.height = 0.40; bush.radial_segments = 6; bush.rings = 3
@@ -199,18 +274,11 @@ func _make_props() -> void:
 			"cactus": mi.mesh = cactus_m; mi.material_override = m_cactus
 			_: mi.mesh = grass_m; mi.material_override = m_grass
 		mi.position = p["p"] + Vector3(0, 0.02, 0); mi.rotation.y = p["r"]; mi.scale = Vector3.ONE * float(p["s"]); view.add_child(mi)
-	# the rock: a lumpy, flat-shaded boulder sitting on the flats, and a smaller one beside it
-	for r in 2:
-		var sp := SphereMesh.new(); sp.radius = 1.0; sp.height = 2.0; sp.radial_segments = 8; sp.rings = 5
-		var st := SurfaceTool.new(); st.create_from(sp, 0); var arrs := st.commit_to_arrays(); var vs: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
-		var nz := FastNoiseLite.new(); nz.seed = 3 + r; nz.frequency = 1.3
-		for k in vs.size():
-			var q: Vector3 = vs[k]; vs[k] = q * (1.0 + 0.28 * nz.get_noise_3dv(q * 1.7)); if vs[k].y < -0.2: vs[k].y = -0.2
-		arrs[Mesh.ARRAY_VERTEX] = vs; var am := ArrayMesh.new(); am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrs)
-		var mi := MeshInstance3D.new(); mi.mesh = _flat(am); mi.layers = 1; mi.material_override = _prop_mat("7a5e52", "52403a", "33282a")
-		var s := 1.0 if r == 0 else 0.45
-		mi.scale = Vector3(1.55, 1.05, 1.3) * s; mi.position = beach.rock + (Vector3.ZERO if r == 0 else Vector3(1.5, 0, 1.2)) + Vector3(0, 0.15 * s, 0); mi.rotation.y = 0.6 + r
-		mi.position.y = beach.height_at(mi.position.x, mi.position.z) + 0.1 * s; view.add_child(mi)
+		plant_nodes.append([mi, p])
+	# the boulders (built and set into the ground by _build_rocks before the water starts)
+	for rk in rock_list:
+		var mi := MeshInstance3D.new(); mi.mesh = rk["mesh"]; mi.layers = 1; mi.material_override = _prop_mat("7a5e52", "52403a", "33282a")
+		mi.scale = rk["scl"]; mi.position = rk["xf"].origin; mi.rotation.y = rk["rot"]; view.add_child(mi); rk["mi"] = mi
 	var arm2 := BoxMesh.new(); arm2.size = Vector3(0.30, 0.03, 0.07)
 	parts = []
 	for k in 5: parts.append([arm2, Transform3D(Basis(Vector3.UP, k * TAU / 5.0), Vector3.ZERO) * Transform3D(Basis(), Vector3(0.13, 0, 0))])
@@ -222,6 +290,7 @@ func _make_props() -> void:
 		if s["star"]: mi.mesh = star_m; mi.material_override = _prop_mat("e8583a", "c03a24", "8a2618")
 		else: mi.mesh = shell_m; mi.material_override = _prop_mat("f4d2c4", "d8a898", "a87868")
 		mi.position = s["p"] + Vector3(0, 0.03, 0); mi.rotation.y = rng.randf() * TAU; view.add_child(mi)
+		shell_nodes.append([mi, s])
 
 # ---------------------------------------------------------------- the hero (the game's mage sprite) and the fish
 func _sprite(tex: String, hf: int, vf: int) -> Sprite3D:
@@ -271,6 +340,29 @@ func _update_fish(delta: float) -> void:
 		s.basis = Basis(Vector3.UP, -a) * Basis(Vector3.RIGHT, -PI * 0.5)  # lying flat, nose along the heading
 		s.frame = int(clock * (6.0 + spd * 4.0) + f["ph"] * 3.0) % 8
 		var sh: Sprite3D = f["sh"]; sh.position = Vector3(p.x + 0.12, b + 0.03, p.z + 0.08); sh.basis = s.basis; sh.frame = s.frame % 2
+
+# The sand as the simulation has it now, back on the CPU: the hero walks on it, plants and shells ride it (sand
+# heaped over a shell buries it, scoured away it drops), and a boulder sinks by however much rock was worn off its top.
+func _follow_sand() -> void:
+	if sand_img == null: return
+	for j in N:
+		for i in N:
+			var c := sand_img.get_pixel(i, j); beach.h[j * N + i] = c.r + c.g
+	for pn in plant_nodes:
+		var p: Vector3 = pn[1]["p"]; pn[0].position.y = beach.height_at(p.x, p.z) + 0.02
+	for sn in shell_nodes:
+		var p: Vector3 = sn[1]["p"]; var b: float = beach.height_at(p.x, p.z)
+		sn[0].position.y = b + 0.03
+		var i := clampi(int(p.x / L), 0, N - 1); var j := posmod(int(p.z / L), N)
+		sn[0].visible = b - h0[j * N + i] < 0.06                  # buried under new sand
+	if rock_img != null:
+		for rk in rock_list:
+			var wear := 0.0; var top := -INF; var ktop := -1
+			for k in rk["cells"]:
+				if h0[k] > top: top = h0[k]; ktop = k
+			if ktop >= 0:
+				var c := rock_img.get_pixel(ktop % N, ktop / N); wear = maxf(0.0, rock0[ktop] - (c.r + c.g))
+			var mi: MeshInstance3D = rk["mi"]; mi.position.y = rk["base_y"] - wear
 
 func _water_depth_at(x: float, z: float) -> float:
 	if state_img == null: return max(0.0, -beach.height_at(x, z))
@@ -377,7 +469,10 @@ func _unhandled_input(e: InputEvent) -> void:
 			KEY_Z: zoom = 2 if zoom == 1 else 1
 			KEY_T: refl_enabled = not refl_enabled
 			KEY_P: pic = (pic + 1) % 3; _layout()
-			KEY_R: sim.reset(beach.depth0)
+			KEY_R: reset_all()
+			KEY_E: sim.erosion = not sim.erosion
+			KEY_BRACKETLEFT: sim.morfac = maxf(1.0, sim.morfac * 0.5)
+			KEY_BRACKETRIGHT: sim.morfac = minf(256.0, sim.morfac * 2.0)
 			KEY_H: help.visible = not help.visible
 			KEY_0: sim.waves = 0.0
 			KEY_1: sim.waves = 0.5
@@ -397,12 +492,37 @@ func _process(delta: float) -> void:
 		sim.pour = Vector4(q.x / WMAP, q.z / WMAP, 0.03, 2.5) if q != null else Vector4.ZERO
 	else: sim.pour = Vector4.ZERO
 	read_t -= delta
-	if read_t <= 0.0: read_t = 0.2; state_img = sim.read_state()
+	if read_t <= 0.0:
+		read_t = 0.2; state_img = sim.read_state()
+		if sim.morph_live: sand_img = sim.read_sand(); rock_img = sim.read_rock(); _follow_sand()
+	_bind_sand()
 	_update_hero(delta); _update_fish(delta); _update_camera(delta); _update_reflection()
-	if info.visible: info.text = "%d fps   waves %.1f   reflections %s   %s x%d   picture: %s (P)" % [Engine.get_frames_per_second(), sim.waves, "on" if refl_enabled else "off", view_mode, zoom, PIC_NAMES[pic]]
+	if info.visible: info.text = "%d fps   waves %.1f   reflections %s   %s x%d   picture: %s (P)   sand: %s" % [Engine.get_frames_per_second(), sim.waves, "on" if refl_enabled else "off", view_mode, zoom, PIC_NAMES[pic], ("moving x%d (E, [ ])" % int(sim.morfac)) if sim.erosion else "still (E)"]
 
 # ---------------------------------------------------------------- the scripted tour (for the video and the checks)
+var lapse_n := 0
+func _lapse() -> void:
+	# (checks) the sand from above over many minutes of simulated time: TPF ticks per frame, a picture every EVERY ticks
+	view_mode = "top" if not "iso" in OS.get_cmdline_user_args() else "iso"; zoom = 1; cam_target = Vector3(WMAP * 0.5, 0.0, WMAP * 0.5)
+	if not sim.paused: sim.paused = true
+	var tpf := 1               # one tick per frame: the simulation's viewports render once per frame
+	var every := int(OS.get_environment("EVERY")) if OS.get_environment("EVERY") != "" else 600
+	var total := int(OS.get_environment("TOTAL")) if OS.get_environment("TOTAL") != "" else 36000
+	if OS.get_environment("NOERO") != "": sim.erosion = false
+	for k in tpf: sim.tick()
+	if sim.batches >= lapse_n * every + 8:
+		view.get_texture().get_image().save_png(shot_dir + "/l_%03d.png" % lapse_n)
+		var si: Image = sim.read_sand(); var tot := 0.0; var lo := 0.0; var hi_ := 0.0
+		for j in N:
+			for i in N:
+				var c := si.get_pixel(i, j); var dz: float = c.r + c.g - h0[j * N + i]; tot += c.r + c.g + sim.morfac * (c.b + c.a) * 0.001
+				lo = minf(lo, dz); hi_ = maxf(hi_, dz)
+		print("LAPSE %d t=%.0fs sand+carried=%.4f  deepest cut %.3f  highest fill %.3f" % [lapse_n, sim.t, tot, lo, hi_])
+		lapse_n += 1
+	if sim.batches >= total: get_tree().quit()
+
 func _script() -> void:
+	if mode == "lapse": _lapse(); return
 	var t := fmod(clock, 40.0) if mode == "demo" else clock
 	demo_dir = Vector2.ZERO; sim.pour = Vector4.ZERO
 	var sea_c := Vector3(WMAP * 0.74, 0.0, beach.rock.z - 3.0)
@@ -422,7 +542,7 @@ func _script() -> void:
 		view_mode = "iso"; zoom = 2; cam_target = Vector3(WMAP * 0.30, 1.0, beach.hero_start.z + 6.0)
 		sim.pour = Vector4(0.22, (beach.hero_start.z + 7.0) / WMAP, 0.03, 2.5)
 	else: zoom = 1; cam_target = Vector3(WMAP * 0.5, 0.4, WMAP * 0.5)
-	if mode == "demo" and t >= 38.0 and t < 38.05: sim.reset(beach.depth0)
+	if mode == "demo" and t >= 38.0 and t < 38.05: reset_all()
 	if mode == "shots":
 		var list := [[4.0, "a_overview"], [10.0, "b_shore_zoom"], [19.5, "c_hero_wading"], [24.5, "d_fish"], [30.0, "e_top"], [37.0, "f_pour"]]
 		for q in 8: list.append([8.0 + q * 0.5, "w%d" % q])
